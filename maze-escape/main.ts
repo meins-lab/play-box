@@ -51,7 +51,7 @@ const LAST_LEVEL = 5;
 const HIDDEN_LEVEL = 6;
 const HIDDEN_CODE = '+lv6';
 // autopilot, also reached from the title: the robot drives itself from level 1,
-// but a held arrow key (or one tap/swipe, for the next tile) steers; let go and it drives again
+// but a held arrow key (or the touch pad) steers; let go and it drives again
 const AI_CODE = '+ai';
 // a tile counts as dangerous when a cat could get there this much sooner than (or later than) the robot
 const THREAT_MARGIN_SECONDS = 0.2;
@@ -69,13 +69,22 @@ let scale = 1;
 let offX = 0;
 let offY = 0;
 
+// touch screens get a floating joystick; in portrait the maze shrinks to leave this much thumb room (css px) under it,
+// plus a top strip so the score row stays clear of the home button
+const PAD_ROOM = 160;
+const TOP_ROOM = 52;
+const touchPad = window.matchMedia('(pointer: coarse)');
+
 const resize = () => {
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.round(window.innerWidth * dpr);
   canvas.height = Math.round(window.innerHeight * dpr);
-  scale = Math.min(canvas.width / W, canvas.height / H);
+  const pad = touchPad.matches && window.innerHeight > window.innerWidth;
+  const top = pad ? TOP_ROOM * dpr : 0;
+  const room = pad ? PAD_ROOM * dpr : 0;
+  scale = Math.min(canvas.width / W, (canvas.height - top - room) / H);
   offX = (canvas.width - W * scale) / 2;
-  offY = (canvas.height - H * scale) / 2;
+  offY = top + (canvas.height - top - room - H * scale) / 2;
 };
 window.addEventListener('resize', resize);
 resize();
@@ -496,10 +505,23 @@ const playerOnCenter = () => {
   }
   // a tap gets this one tile center; after that the autopilot is back unless a key is still held
   userTurn = false;
+  // manual play moves only while a direction is held: let go and it stops on this tile
+  if (!autopilot) {
+    const held = heldDir();
+    if (!held) {
+      player.dir = STOP;
+      return;
+    }
+    player.nextDir = held;
+  }
   if (playerCanWalk(player.x + player.nextDir.x, player.y + player.nextDir.y)) {
     player.dir = player.nextDir;
   }
   if (!playerCanWalk(player.x + player.dir.x, player.y + player.dir.y)) {
+    if (!autopilot) {
+      player.dir = STOP;
+      return;
+    }
     // never stand still: at a wall turn left or right (random if both open), reverse only at a dead end
     const sides = [
       { x: player.dir.y, y: -player.dir.x },
@@ -632,6 +654,18 @@ const KEYS: Record<string, Dir> = {
   KeyA: LEFT,
   KeyS: DOWN,
   KeyD: RIGHT,
+  PadUp: UP,
+  PadLeft: LEFT,
+  PadDown: DOWN,
+  PadRight: RIGHT,
+};
+// the most recently pressed direction that is still held (Set keeps insertion order)
+const heldDir = () => {
+  let d: Dir | null = null;
+  for (const k of heldKeys) {
+    d = KEYS[k] ?? d;
+  }
+  return d;
 };
 // typing the hidden code: '+' opens a prompt at the bottom, everything else is ignored until Enter/Escape
 const typeCode = (e: KeyboardEvent) => {
@@ -666,6 +700,7 @@ window.addEventListener('keydown', (e) => {
   const d = KEYS[e.code];
   if (d) {
     e.preventDefault();
+    heldKeys.delete(e.code);
     heldKeys.add(e.code);
     setDir(d);
   } else if (e.code === 'Space' || e.code === 'Enter') {
@@ -680,29 +715,78 @@ window.addEventListener('blur', () => {
   heldKeys.clear();
 });
 
-// swipe on touch screens
-let swipeStart: { x: number; y: number } | null = null;
-window.addEventListener('pointerdown', (e) => {
-  swipeStart = { x: e.clientX, y: e.clientY };
+// tap anywhere starts the game; steering on touch screens is the joystick below
+window.addEventListener('pointerdown', () => {
   if (state === 'ending' || ((state === 'title' || state === 'over') && code === null)) {
     setDir(LEFT);
   }
 });
-window.addEventListener('pointermove', (e) => {
-  if (!swipeStart) {
+
+// floating joystick: it appears where the thumb lands, the knob follows the thumb inside the base,
+// and the nearest of the four directions is held until the thumb lifts
+const stickEl = document.getElementById('stick')!;
+const baseEl = stickEl.firstElementChild as HTMLElement;
+const knobEl = baseEl.firstElementChild as HTMLElement;
+const STICK_RADIUS = 48;
+const STICK_DEAD = 12;
+let stickId: number | null = null;
+let stickX = 0;
+let stickY = 0;
+let padCode: string | null = null;
+const setPad = (next: string | null) => {
+  if (next === padCode) {
     return;
   }
-  const dx = e.clientX - swipeStart.x;
-  const dy = e.clientY - swipeStart.y;
-  if (Math.hypot(dx, dy) < 24) {
+  if (padCode) {
+    heldKeys.delete(padCode);
+  }
+  padCode = next;
+  if (next) {
+    heldKeys.add(next);
+    setDir(KEYS[next]);
+  }
+};
+const handleStickDown = (e: PointerEvent) => {
+  if (stickId !== null) {
     return;
   }
-  setDir(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? RIGHT : LEFT) : dy > 0 ? DOWN : UP);
-  swipeStart = { x: e.clientX, y: e.clientY };
-});
-window.addEventListener('pointerup', () => {
-  swipeStart = null;
-});
+  stickId = e.pointerId;
+  stickEl.setPointerCapture(e.pointerId);
+  stickX = e.clientX;
+  stickY = e.clientY;
+  baseEl.style.left = `${stickX}px`;
+  baseEl.style.top = `${stickY}px`;
+  knobEl.style.transform = '';
+  baseEl.hidden = false;
+};
+const handleStickMove = (e: PointerEvent) => {
+  if (e.pointerId !== stickId) {
+    return;
+  }
+  const dx = e.clientX - stickX;
+  const dy = e.clientY - stickY;
+  const dist = Math.hypot(dx, dy);
+  const k = dist > STICK_RADIUS ? STICK_RADIUS / dist : 1;
+  knobEl.style.transform = `translate(${dx * k}px, ${dy * k}px)`;
+  if (dist < STICK_DEAD) {
+    setPad(null);
+    return;
+  }
+  setPad(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'PadRight' : 'PadLeft') : dy > 0 ? 'PadDown' : 'PadUp');
+};
+const handleStickUp = (e: PointerEvent) => {
+  if (e.pointerId !== stickId) {
+    return;
+  }
+  stickId = null;
+  baseEl.hidden = true;
+  setPad(null);
+};
+stickEl.addEventListener('pointerdown', handleStickDown);
+stickEl.addEventListener('pointermove', handleStickMove);
+stickEl.addEventListener('pointerup', handleStickUp);
+stickEl.addEventListener('pointercancel', handleStickUp);
+stickEl.addEventListener('lostpointercapture', handleStickUp);
 
 // ---- drawing ----
 
