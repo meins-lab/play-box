@@ -33,19 +33,55 @@ export const odds = (level: number) => {
     return { success: 750 - 10 * (level - 10), destroy: 0, drop: true };
   }
   // ponytail: +30부터 실패해도 단계를 내리지 않는다. 내리면 성공 50% 미만 구간이 내리막이 되어 +100까지 기대 시도가 수십억 번으로 뛴다
-  return { success: 500 - 4 * (level - 30), destroy: (level - 29) / 2, drop: false };
+  return { success: 500 - 4 * (level - 30), destroy: 2 * (level - 29), drop: false };
 };
 
-export type Outcome = 'success' | 'fail' | 'drop' | 'destroy';
+// 파괴되면 +0이 아니라 지금 검 계열의 첫 단계(+30, +40 … +90)로 돌아간다. 계열은 10단계마다 바뀐다
+// ponytail: +0으로 되돌리면 +100까지 중앙값 5천 번·파괴 30번을 넘어 포기하게 된다(1,000판 시뮬레이션). 지금 규칙은 중앙값 약 1천 번
+export const checkpoint = (level: number) => {
+  return Math.floor(level / 10) * 10;
+};
 
-export const enhance = (level: number, rand: () => number = Math.random) => {
+export type Outcome = 'success' | 'great' | 'fail' | 'drop' | 'destroy';
+
+// 빛나는 검: 강화를 누를 때 3%로 발동하고, FRENZY_MS 동안 연타한 횟수만큼 성공 확률이 오른다
+export const FRENZY_CHANCE = 0.03;
+export const FRENZY_MS = 3000;
+// 한 번 칠 때 원래 성공 확률의 2%씩 오르고 최대 1.5배까지. 고단계일수록 오르는 폭(%p)이 작다
+const TAP_RATE = 0.02;
+const TAP_CAP = 0.5;
+// 이벤트 중 성공의 5%는 대성공(+3)
+export const GREAT_CHANCE = 0.05;
+export const GREAT_STEP = 3;
+
+// 담금질: 성공 없이 실패(하락 포함)할 때마다 원래 성공 확률의 10%씩 오르고 최대 2배까지. 성공하거나 파괴되면 사라진다
+// 연속 실패가 길어질 때 「이번엔 된다」는 기대를 주려는 것이다. 연타 보너스와 더한다
+const PITY_RATE = 0.1;
+const PITY_CAP = 1;
+
+export const boostedSuccess = (level: number, taps: number, fails: number) => {
   const o = odds(level);
+  const boost = Math.min(taps * TAP_RATE, TAP_CAP) + Math.min(fails * PITY_RATE, PITY_CAP);
+  return Math.min(Math.round(o.success * (1 + boost)), 1000 - o.destroy);
+};
+
+export const frenzySuccess = (level: number, taps: number) => {
+  return boostedSuccess(level, taps, 0);
+};
+
+// taps가 null이면 평소 강화, 숫자면 빛나는 검 이벤트 중 강화. fails는 지금까지 이어진 실패 횟수
+export const enhance = (level: number, rand: () => number = Math.random, taps: number | null = null, fails = 0) => {
+  const o = odds(level);
+  const success = boostedSuccess(level, taps ?? 0, fails);
   const roll = rand() * 1000;
-  if (roll < o.success) {
+  if (roll < success) {
+    if (taps !== null && rand() < GREAT_CHANCE) {
+      return { outcome: 'great' as Outcome, level: Math.min(level + GREAT_STEP, MAX_LEVEL) };
+    }
     return { outcome: 'success' as Outcome, level: level + 1 };
   }
-  if (roll < o.success + o.destroy) {
-    return { outcome: 'destroy' as Outcome, level: 0 };
+  if (roll < success + o.destroy) {
+    return { outcome: 'destroy' as Outcome, level: checkpoint(level) };
   }
   if (o.drop) {
     return { outcome: 'drop' as Outcome, level: level - 1 };
@@ -80,7 +116,7 @@ export const unpack = (v: string | null): State | null => {
   try {
     const [level, best, tries, broken] = JSON.parse(atob(raw));
     const ok = [level, best, tries, broken].every((n) => Number.isInteger(n) && n >= 0) &&
-      level <= MAX_LEVEL && level <= best && best <= MAX_LEVEL && best <= tries && broken <= tries;
+      level <= MAX_LEVEL && level <= best && best <= MAX_LEVEL && best <= tries * GREAT_STEP && broken <= tries;
     return ok ? { level, best, tries, broken } : null;
   } catch {
     return null;
