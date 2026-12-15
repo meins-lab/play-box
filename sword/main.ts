@@ -1,11 +1,13 @@
-import { enhance, MAX_LEVEL, NAMES, odds, pack, unpack } from './forge.ts';
+import { boostedSuccess, checkpoint, enhance, FRENZY_CHANCE, FRENZY_MS, MAX_LEVEL, NAMES, odds, pack, unpack } from './forge.ts';
 import { gameEnd, gameStart, playing } from '../shared/analytics.ts';
 
 import type { Outcome, State } from './forge.ts';
 
 const KEY = 'sword-state';
-// 파괴 연출이 끝나기 전에 +0 목검으로 바뀌면 깨지는 장면이 안 보인다
+// 파괴 연출이 끝나기 전에 돌아갈 단계의 검으로 바뀌면 깨지는 장면이 안 보인다
 const DESTROY_MS = 700;
+// 빛나는 검 이벤트 결과가 나온 뒤에는 연타가 이어져도 결과를 볼 수 있게 잠깐 강화를 막는다
+const RESULT_LOCK_MS = 2000;
 
 const $ = (id: string) => document.getElementById(id)!;
 const levelEl = $('level');
@@ -23,6 +25,8 @@ const brokenEl = $('broken');
 const resetEl = $('reset') as HTMLButtonElement;
 const homeEl = $('home') as HTMLAnchorElement;
 const leaveEl = $('leave') as HTMLDialogElement;
+const whiteoutEl = $('whiteout');
+const mainEl = document.querySelector('main')!;
 
 const load = (): State => {
   try {
@@ -52,6 +56,11 @@ const state = load();
 let busy = false;
 let guarded = false;
 let leaveTo: 'home' | 'back' = 'home';
+// 빛나는 검 이벤트 중 연타 횟수. 이벤트가 아니면 null
+let frenzyTaps: number | null = null;
+// ponytail: 담금질은 저장하지 않는다. 새로 열면 사라지고, 저장값 서명 형식을 바꾸지 않아도 된다
+let fails = 0;
+let lockUntil = 0;
 
 const src = (n: number) => {
   return `/sword/sword-${String(n).padStart(3, '0')}.webp`;
@@ -65,9 +74,28 @@ const AURAS = ['#b08a5a', '#aab4c0', '#d9a441', '#ff8a3d', '#b98cff', '#ffcc4d',
 
 const MESSAGES: Record<Outcome, (n: number) => string> = {
   success: (n) => `강화 성공! +${n}`,
+  great: (n) => `대성공!!! +${n}`,
   fail: () => '강화 실패. 검은 무사합니다',
   drop: (n) => `강화 실패… +${n}(으)로 떨어졌습니다`,
-  destroy: () => '검이 산산조각 났습니다…',
+  destroy: (n) => `검이 산산조각 났습니다… +${n}부터 다시`,
+};
+
+// 성공·실패·파괴를 카드 세 장으로 크게 보여 준다. 파괴가 없는 구간은 「없음」으로 흐리게
+const renderOdds = (n: number) => {
+  const o = odds(n);
+  const success = boostedSuccess(n, 0, fails);
+  const fail = 1000 - success - o.destroy;
+  const w = (permille: number) => {
+    return `style="width:${permille / 10}%"`;
+  };
+  oddsEl.innerHTML =
+    `<div class="bar"><i class="s" ${w(success)}></i><i class="f" ${w(fail)}></i><i class="d" ${w(o.destroy)}></i></div>` +
+    '<div class="cards">' +
+    `<div class="s"><span>성공</span><b>${pct(success)}</b><small>+${n + 1}</small></div>` +
+    `<div class="f"><span>실패</span><b>${pct(fail)}</b><small>${o.drop ? `+${n - 1}로 하락` : '단계 유지'}</small></div>` +
+    `<div class="d${o.destroy ? '' : ' none'}"><span>파괴</span><b>${o.destroy ? pct(o.destroy) : '없음'}</b><small>${o.destroy ? `+${checkpoint(n)}으로` : '안전 구간'}</small></div>` +
+    '</div>' +
+    (fails ? `<div class="pity">담금질 ${fails}겹 · 성공 확률 ${pct(o.success)} → ${pct(success)}</div>` : '');
 };
 
 const render = () => {
@@ -85,19 +113,7 @@ const render = () => {
   if (done) {
     oddsEl.innerHTML = '';
   } else {
-    const o = odds(n);
-    const fail = 1000 - o.success - o.destroy;
-    const w = (permille: number) => {
-      return `style="width:${permille / 10}%"`;
-    };
-    // 성공·실패·파괴를 카드 세 장으로 크게 보여 준다. 파괴가 없는 구간은 「없음」으로 흐리게
-    oddsEl.innerHTML =
-      `<div class="bar"><i class="s" ${w(o.success)}></i><i class="f" ${w(fail)}></i><i class="d" ${w(o.destroy)}></i></div>` +
-      '<div class="cards">' +
-      `<div class="s"><span>성공</span><b>${pct(o.success)}</b><small>+${n + 1}</small></div>` +
-      `<div class="f"><span>실패</span><b>${pct(fail)}</b><small>${o.drop ? `+${n - 1}로 하락` : '단계 유지'}</small></div>` +
-      `<div class="d${o.destroy ? '' : ' none'}"><span>파괴</span><b>${o.destroy ? pct(o.destroy) : '없음'}</b><small>${o.destroy ? '+0으로' : '안전 구간'}</small></div>` +
-      '</div>';
+    renderOdds(n);
     new Image().src = src(n + 1);
   }
   bestEl.textContent = `+${state.best}`;
@@ -112,9 +128,9 @@ const play = (cls: Outcome) => {
   stageEl.className = `stage ${cls === 'drop' ? 'fail' : cls}`;
 };
 
-// 높은 단계일수록 망치질을 여러 번 해서 결과를 늦게 보여 준다: +49까지 1번, +89까지 2번, 그 위 3번
+// 마지막 구간(+90부터)만 망치질을 두 번 해서 결과를 늦게 보여 준다. 시도의 절반쯤이 이 구간이라 세 번이면 너무 느리다
 const strikesFor = (n: number) => {
-  return n < 50 ? 1 : n < 90 ? 2 : 3;
+  return n < 90 ? 1 : 2;
 };
 // 휘두르기 한 번: 천천히 들어 올려 잠깐 멈췄다가(예비 동작) 빠르게 내려친다. 닿는 순간은 CSS swing의 46%
 const STRIKE_MS = 520;
@@ -191,7 +207,8 @@ const burst = (power: number) => {
       { transform: `translate(calc(-50% + ${dx * 1.25}px), calc(-50% + ${dy + 60}px)) scale(0.2)`, opacity: 0 },
     ], { duration: 420 + Math.random() * 260, easing: 'cubic-bezier(.2,.7,.4,1)' }).onfinish = () => spark.remove();
   }
-  document.body.animate([
+  // body가 아니라 main을 흔든다. body는 overflow: clip이라 흔들린 만큼 스크롤이 생기지 않는다
+  mainEl.animate([
     { transform: 'translate(0, 0)' },
     { transform: `translate(${-4 - 3 * power}px, ${5 + 3 * power}px)` },
     { transform: `translate(${3 + 2 * power}px, ${-3 - 2 * power}px)` },
@@ -201,7 +218,11 @@ const burst = (power: number) => {
 };
 
 const handleGoBtnClick = () => {
-  if (busy || leaveEl.open || state.level >= MAX_LEVEL) {
+  if (frenzyTaps !== null) {
+    handleFrenzyTap();
+    return;
+  }
+  if (busy || performance.now() < lockUntil || leaveEl.open || state.level >= MAX_LEVEL) {
     return;
   }
   // 뒤로가기를 가로채려면 막을 기록 한 칸이 필요하다. 클릭(사용자 조작) 안에서 넣어야 브라우저가 건너뛰지 않는다
@@ -210,6 +231,74 @@ const handleGoBtnClick = () => {
     history.pushState({ sword: true }, '');
   }
   busy = true;
+  if (Math.random() < FRENZY_CHANCE) {
+    startFrenzy();
+    return;
+  }
+  strike(null);
+};
+
+// 화면 전체를 하얗게 덮었다가 걷어 낸다
+const whiteout = (ms: number, peak = 1) => {
+  whiteoutEl.animate([{ opacity: peak }, { opacity: 0 }], { duration: ms, easing: 'ease-out' });
+};
+
+// 연타할 때마다 맑은 소리가 한 음씩 높아진다. 숫자 대신 귀와 빛으로 「차오른다」는 느낌만 준다
+const ping = (charge: number) => {
+  audio ??= new AudioContext();
+  const a = audio;
+  const t = a.currentTime;
+  const o = a.createOscillator();
+  const g = a.createGain();
+  o.type = 'triangle';
+  o.frequency.value = 880 * 2 ** (charge * 1.5);
+  g.gain.setValueAtTime(0.12, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+  o.connect(g).connect(a.destination);
+  o.start(t);
+  o.stop(t + 0.2);
+};
+
+// 빛나는 검: 오르는 확률은 보여 주지 않는다. 확률 카드와 버튼은 그대로 두고, 연타할수록 빛·흔들림·소리만 세진다
+// ponytail: 25번(최대 보너스)에서 빛이 꽉 찬다. TAP_CAP / TAP_RATE를 바꾸면 이 값도 같이 바꾼다
+const FULL_CHARGE_TAPS = 25;
+const startFrenzy = () => {
+  frenzyTaps = 0;
+  stageEl.style.setProperty('--charge', '0');
+  stageEl.className = 'stage glow';
+  document.body.classList.add('frenzy');
+  whiteout(500, 0.9);
+  msgEl.className = 'msg';
+  void msgEl.offsetWidth;
+  msgEl.className = 'msg pop frenzy';
+  msgEl.textContent = '검이 새하얗게 빛난다!! 마구 두드려라!!';
+  clang(1);
+  navigator.vibrate?.([40, 30, 40]);
+  setTimeout(() => {
+    const taps = frenzyTaps;
+    frenzyTaps = null;
+    document.body.classList.remove('frenzy');
+    stageEl.className = 'stage';
+    whiteout(350, 0.7);
+    strike(taps);
+  }, FRENZY_MS);
+};
+
+const handleFrenzyTap = () => {
+  if (frenzyTaps === null) {
+    return;
+  }
+  frenzyTaps++;
+  const charge = Math.min(frenzyTaps / FULL_CHARGE_TAPS, 1);
+  stageEl.style.setProperty('--charge', charge.toFixed(2));
+  ping(charge);
+  swordEl.animate([
+    { transform: `translate(${(Math.random() - 0.5) * (6 + 14 * charge)}px, ${(Math.random() - 0.5) * (6 + 14 * charge)}px) scale(${1.04 + 0.06 * charge})` },
+    { transform: 'none' },
+  ], { duration: 120, easing: 'ease-out' });
+};
+
+const strike = (taps: number | null) => {
   goEl.disabled = true;
   const strikes = strikesFor(state.level);
   for (let i = 0; i < strikes; i++) {
@@ -233,16 +322,21 @@ const handleGoBtnClick = () => {
       msgEl.textContent = '깡! '.repeat(i + 1).trim();
     }, i * STRIKE_MS + IMPACT_MS);
   }
-  setTimeout(resolve, strikes * STRIKE_MS);
+  setTimeout(() => resolve(taps), strikes * STRIKE_MS);
 };
 
-const resolve = () => {
+const resolve = (taps: number | null) => {
   busy = false;
   // 기록이 저장돼 이어지는 게임이라, 처음 강화한 때부터 파괴되거나 +100에 닿을 때까지를 한 판으로 센다
   if (!playing()) {
     gameStart('sword', () => ({ level: state.level, best: state.best }));
   }
-  const r = enhance(state.level);
+  const before = state.best;
+  const r = enhance(state.level, Math.random, taps, fails);
+  fails = r.outcome === 'fail' || r.outcome === 'drop' ? fails + 1 : 0;
+  if (taps !== null) {
+    lockUntil = performance.now() + RESULT_LOCK_MS;
+  }
   state.tries++;
   state.level = r.level;
   state.best = Math.max(state.best, r.level);
@@ -256,7 +350,23 @@ const resolve = () => {
   void msgEl.offsetWidth;
   msgEl.className = `msg pop ${r.outcome}`;
   msgEl.textContent = MESSAGES[r.outcome](r.level);
+  // 최고 기록을 넘어 새 계열(+10, +20 …)의 검을 처음 손에 넣는 순간
+  const newFamily = r.level < MAX_LEVEL && Math.floor(r.level / 10) > Math.floor(before / 10);
+  if (newFamily) {
+    msgEl.className = 'msg pop great';
+    msgEl.textContent = `새 검 획득! ${NAMES[r.level]}`;
+    whiteout(700, 0.8);
+    burst(1);
+    navigator.vibrate?.([40, 30, 80]);
+  }
   play(r.outcome);
+  // 대성공: 화면이 하얗게 터지고 불똥이 두 번 튄다
+  if (r.outcome === 'great') {
+    whiteout(900);
+    burst(1);
+    setTimeout(() => burst(1), 180);
+    navigator.vibrate?.([60, 40, 60, 40, 120]);
+  }
   if (r.outcome === 'destroy') {
     busy = true;
     goEl.disabled = true;
@@ -272,6 +382,7 @@ const resolve = () => {
 
 const handleResetBtnClick = () => {
   state.level = 0;
+  fails = 0;
   msgEl.textContent = '';
   render();
 };
@@ -322,6 +433,7 @@ const handleLeaveDialogClose = () => {
 };
 
 goEl.addEventListener('click', handleGoBtnClick);
+stageEl.addEventListener('click', handleFrenzyTap);
 homeEl.addEventListener('click', handleHomeLinkClick);
 leaveEl.addEventListener('close', handleLeaveDialogClose);
 window.addEventListener('popstate', handleWindowPopState);
